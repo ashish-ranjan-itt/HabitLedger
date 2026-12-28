@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 var connection = builder.Configuration.GetConnectionString("Ledger") ??
@@ -29,16 +30,31 @@ builder.Services.ConfigureApplicationCookie(options =>
     };
 });
 builder.Services.AddAuthorization();
+builder.Services.AddRateLimiter(options=>{
+    options.RejectionStatusCode=StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("routine-intake",context=>RateLimitPartition.GetFixedWindowLimiter(
+        context.User.FindFirstValue(ClaimTypes.NameIdentifier)??"anonymous",
+        _=>new FixedWindowRateLimiterOptions {
+            Window=TimeSpan.FromMinutes(1), PermitLimit=6, QueueLimit=0
+        }));
+    options.OnRejected=async (context,token)=>await context.HttpContext.Response
+        .WriteAsJsonAsync("Please wait a minute before suggesting more habits.",token);
+});
+builder.Services.AddScoped<HabitService>();
+builder.Services.AddHttpClient("RoutineAI",client=>{
+    client.Timeout=TimeSpan.FromSeconds(45);
+    client.MaxResponseContentBufferSize=256*1024;
+}).ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler{AllowAutoRedirect=false});
 var app = builder.Build();
 if (app.Environment.IsDevelopment())
 {
     using var scope = app.Services.CreateScope();
-    await scope.ServiceProvider.GetRequiredService<LedgerDb>().Database.EnsureCreatedAsync();
+    await scope.ServiceProvider.GetRequiredService<LedgerDb>().Database.MigrateAsync();
 }
 app.Use(async (context, next) =>
 {
     context.Response.Headers.CacheControl = "no-store";
-    if (HttpMethods.IsPost(context.Request.Method) &&
+    if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method) &&
         context.Request.Headers["X-Ledger"] != "1")
     {
         context.Response.StatusCode = 403;
@@ -48,32 +64,9 @@ app.Use(async (context, next) =>
 });
 app.UseAuthentication();
 app.UseAuthorization();
-var auth = app.MapGroup("/api/auth");
-auth.MapPost("/register", async (Credentials input, UserManager<IdentityUser> users) =>
-{
-    var email = input.Email?.Trim();
-    if (string.IsNullOrWhiteSpace(email) || email.Length > 254 ||
-        input.Password is not { Length: >= 12 and <= 128 })
-        return Results.BadRequest();
-    var result = await users.CreateAsync(new IdentityUser(email) { Email = email }, input.Password);
-    return result.Succeeded ? Results.NoContent() : Results.BadRequest();
-});
-auth.MapPost("/login", async (Credentials input, SignInManager<IdentityUser> signIn) =>
-{
-    if (string.IsNullOrWhiteSpace(input.Email) || input.Password is not { Length: > 0 and <= 128 })
-        return Results.Unauthorized();
-    var result = await signIn.PasswordSignInAsync(input.Email.Trim(), input.Password,
-        isPersistent: false, lockoutOnFailure: true);
-    return result.Succeeded ? Results.NoContent() : Results.Unauthorized();
-});
-auth.MapGet("/me", (HttpContext context) => new { email = context.User.Identity!.Name })
-    .RequireAuthorization();
-auth.MapPost("/logout", async (SignInManager<IdentityUser> signIn) =>
-{
-    await signIn.SignOutAsync();
-    return Results.NoContent();
-}).RequireAuthorization();
+app.UseRateLimiter();
+app.MapIntake();
+app.MapAuth();
+app.MapHabits();
+app.MapLedger();
 app.Run();
-
-record Credentials(string? Email, string? Password);
-class LedgerDb(DbContextOptions<LedgerDb> options) : IdentityDbContext<IdentityUser>(options);
